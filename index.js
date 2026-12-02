@@ -1,10 +1,12 @@
 const express = require('express');
+const url = require('url');
 const app = express();
 
 // ---------------------------------------------------------------
-// foipreso.com.br - gerador de "prisões" de brincadeira
-// GET /                 -> formulário para "prender" alguém
-// GET /p?n=NOME&c=CRIME -> ficha da "prisão" (link para compartilhar)
+// foipreso.com.br - "prisões" de brincadeira por subdomínio
+// https://foipreso.com.br / www       -> formulário para "prender" alguém
+// https://joao.foipreso.com.br        -> "Joao foi preso!" com texto pronto
+// https://joao.foipreso.com.br/?v=2   -> mesma pessoa, outro crime sorteado
 // ---------------------------------------------------------------
 
 const CRIMES = [
@@ -41,6 +43,25 @@ function hash(str) {
     return h >>> 0;
 }
 const escolhe = (lista, seed) => lista[seed % lista.length];
+
+// Domínio base. Tudo antes dele vira o nome: joao-silva.foipreso.com.br -> "Joao Silva"
+const DOMINIO = (process.env.DOMINIO || 'foipreso.com.br').toLowerCase();
+
+function subdominio(req) {
+    const host = String(req.headers.host || '').split(':')[0].toLowerCase();
+    let sub = '';
+    if (host.endsWith('.' + DOMINIO)) sub = host.slice(0, -(DOMINIO.length + 1));
+    else if (host.endsWith('.localhost')) sub = host.slice(0, -'.localhost'.length); // testes locais
+    sub = sub.split('.')[0];
+    return sub === 'www' ? '' : sub;
+}
+
+function nomeDoSubdominio(sub) {
+    let txt = sub;
+    try { txt = url.domainToUnicode(sub) || sub; } catch (e) {}
+    return limpa(txt.replace(/[-_]+/g, ' '), 40)
+        .split(' ').map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join(' ');
+}
 
 function iniciais(nome) {
     return nome.split(' ').filter(Boolean).slice(0, 2).map((p) => p[0].toUpperCase()).join('') || '?';
@@ -110,55 +131,57 @@ ${url ? `<meta property="og:url" content="${esc(url)}">` : ''}
 </html>`;
 }
 
-app.get('/', (req, res) => {
-    const sugestoes = JSON.stringify(CRIMES);
+function formulario(req, res) {
     res.send(pagina({
         titulo: 'Foi Preso! 🚨 Prenda seu amigo (de brincadeira)',
-        descricao: 'Escolha um amigo, invente o "crime" e mande o link da ficha policial mais injusta do mundo.',
+        descricao: 'Digite o nome de um amigo e mande o link: nome.foipreso.com.br',
         corpo: `
 <div class="sirene">🚨</div>
 <h1>Quem <span>foi preso</span> hoje?</h1>
-<p class="sub">Escolha a vítima, invente o "crime" e mande o link. A pena e a fiança a gente decide.</p>
-<form class="card" action="/p" method="get" autocomplete="off">
+<p class="sub">Digite o nome e mande o link. O crime, a pena e a fiança a gente inventa.</p>
+<form class="card" id="form" autocomplete="off">
   <label for="n">Nome do meliante</label>
-  <input id="n" name="n" maxlength="40" required placeholder="Ex.: Joãozinho do 302">
-  <label for="c">Qual foi o crime?</label>
-  <textarea id="c" name="c" maxlength="120" required placeholder="Ex.: comeu o último pedaço de pizza"></textarea>
-  <div class="row"><button type="button" class="btn ghost" id="sortear">🎲 Sortear um crime</button></div>
+  <input id="n" maxlength="40" required placeholder="Ex.: joao">
+  <p class="sub" style="margin:10px 0 0">Link: <b id="previa">nome.${esc(DOMINIO)}</b></p>
   <button class="full" type="submit">🚔 PRENDER!</button>
 </form>
 <script>
-  const crimes = ${sugestoes};
-  document.getElementById('sortear').onclick = () => {
-    document.getElementById('c').value = crimes[Math.floor(Math.random() * crimes.length)];
+  const base = location.host.replace(/^www\\./, '');
+  const slug = (s) => s.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  const n = document.getElementById('n');
+  n.oninput = () => { document.getElementById('previa').textContent = (slug(n.value) || 'nome') + '.' + base; };
+  document.getElementById('form').onsubmit = (e) => {
+    e.preventDefault();
+    const s = slug(n.value);
+    if (s) location.href = location.protocol + '//' + s + '.' + base + '/';
   };
 </script>`,
     }));
-});
+}
 
-app.get('/p', (req, res) => {
-    const nome = limpa(req.query.n, 40);
-    const crime = limpa(req.query.c, 120);
-    if (!nome || !crime) return res.redirect('/');
+function ficha(req, res, sub) {
+    const nome = nomeDoSubdominio(sub);
+    if (!nome) return formulario(req, res);
+    const v = Math.max(0, Math.min(999, parseInt(req.query.v, 10) || 0));
 
-    const seed = hash(nome.toLowerCase() + '|' + crime.toLowerCase());
-    const pena = escolhe(PENAS, seed);
+    const seed = hash(sub + '|' + v);
+    const crime = escolhe(CRIMES, seed);
+    const pena = escolhe(PENAS, seed >>> 4);
     const fianca = escolhe(FIANCAS, seed >>> 8);
-    const ficha = String(seed % 90000 + 10000);
-    const url = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
+    const numero = String(seed % 90000 + 10000);
     const titulo = `${nome} foi preso! 🚨`;
 
     res.send(pagina({
         titulo,
         descricao: `Crime: ${crime}. Fiança: ${fianca}. Clique para ver a ficha (é brincadeira!).`,
-        url,
         corpo: `
 <div class="sirene">🚨</div>
 <h1><span>${esc(nome)}</span> foi preso!</h1>
-<p class="sub">Acabou de ser levado(a) para a delegacia da zoeira.</p>
+<p class="sub">Testemunhas contam que ${esc(nome)} ${esc(crime)}. Foi levado(a) direto para a delegacia da zoeira.</p>
 <div class="card" id="ficha">
   <div class="cela"><div class="rosto">${esc(iniciais(nome))}</div><div class="grades"><i></i><i></i><i></i><i></i><i></i></div></div>
-  <div class="placa">FICHA Nº ${ficha}</div>
+  <div class="placa">FICHA Nº ${numero}</div>
   <dl>
     <dt>Meliante</dt><dd>${esc(nome)}</dd>
     <dt>Crime</dt><dd>${esc(crime)}</dd>
@@ -170,11 +193,14 @@ app.get('/p', (req, res) => {
 <div class="botoes">
   <button id="fianca">💸 Pagar a fiança (${esc(fianca)})</button>
   <button class="alt" id="compartilhar">📲 Mandar pro grupo</button>
-  <a class="btn ghost" href="/">🚔 Prender outra pessoa</a>
+  <a class="btn ghost" href="/?v=${v + 1}">🎲 Inventar outro crime</a>
+  <a class="btn ghost" id="outra" href="#">🚔 Prender outra pessoa</a>
 </div>
 <script>
   const url = location.href;
-  const texto = ${JSON.stringify(`🚨 ${nome} foi preso! Crime: ${crime}. Veja a ficha:`)};
+  const texto = ${JSON.stringify(`🚨 ${nome} foi preso! Crime: ${crime}. Veja a ficha:`).replace(/</g, '\\u003c')};
+  const parts = location.host.split('.');
+  document.getElementById('outra').href = location.protocol + '//' + parts.slice(1).join('.') + '/';
   const toast = (m) => { const t = document.getElementById('toast'); t.textContent = m; t.classList.add('on'); setTimeout(() => t.classList.remove('on'), 2200); };
   document.getElementById('compartilhar').onclick = async () => {
     if (navigator.share) { try { await navigator.share({ title: document.title, text: texto, url }); } catch (e) {} return; }
@@ -200,6 +226,11 @@ app.get('/p', (req, res) => {
   };
 </script>`,
     }));
+}
+
+app.get('/', (req, res) => {
+    const sub = subdominio(req);
+    return sub ? ficha(req, res, sub) : formulario(req, res);
 });
 
 app.use((req, res) => res.redirect('/'));
